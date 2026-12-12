@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+env/
+*.egg-info/
+.pytest_cache/
+instance/
+*.db
+*.sqlite3
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
+
+# Environment & Secrets
+.env
+backend/.env
+frontend/.env
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
+Smart-Electricity-Theft-Detection-Source.zip
