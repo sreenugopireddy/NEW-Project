@@ -3,7 +3,7 @@ import os
 import numpy as np
 from flask import Blueprint, request, jsonify, current_app
 from app.extensions import db
-from app.models import Consumer, MeterReading, DetectionResult, Investigation
+from app.models import Consumer, DatasetImport, MeterReading, DetectionResult, Investigation
 from app.utils.auth_utils import role_required, get_current_user
 from app.utils.audit import log_activity, notify_admins
 from app.ml.pipeline import (
@@ -35,13 +35,45 @@ def train_ml_models():
     data = request.get_json(silent=True) or {}
     dataset_filename = (data.get("dataset_filename") or "synthetic_electricity_1200.csv").strip()
     dataset_name = (data.get("dataset_name") or dataset_filename).strip()
+    if not dataset_filename or os.path.basename(dataset_filename) != dataset_filename:
+        return jsonify({"error": "Select a dataset filename inside the managed datasets folder."}), 400
+    column_mapping = data.get("column_mapping")
+    if column_mapping is not None and not isinstance(column_mapping, dict):
+        return jsonify({"error": "column_mapping must be an object."}), 400
+    label_semantics_verified = data.get("label_semantics_verified", False)
+    if not isinstance(label_semantics_verified, bool):
+        return jsonify({"error": "label_semantics_verified must be a boolean."}), 400
 
     datasets_dir = current_app.config["UPLOAD_FOLDER"]
     models_dir = current_app.config["ML_MODELS_FOLDER"]
     dataset_path = os.path.join(datasets_dir, dataset_filename)
-
-    metrics = train_models(dataset_path, models_dir, dataset_name)
-    log_activity(current_user, "Trained ML Models", f"Trained RF & Isolation Forest on {dataset_name}")
+    import_record = DatasetImport.query.filter_by(filename=dataset_filename).first()
+    dataset_type = (
+        import_record.dataset_type if import_record
+        else "synthetic" if dataset_filename == "synthetic_electricity_1200.csv"
+        else "custom"
+    )
+    try:
+        metrics = train_models(
+            dataset_path,
+            models_dir,
+            dataset_name,
+            dataset_type=dataset_type,
+            column_mapping=column_mapping,
+            label_semantics_verified=label_semantics_verified,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"error": f"Dataset could not be trained: {exc}"}), 400
+    trained_models = [
+        name.replace("_", " ").title()
+        for name in ("random_forest", "isolation_forest")
+        if name in metrics
+    ]
+    log_activity(
+        current_user,
+        "Trained ML Models",
+        f"Trained {', '.join(trained_models)} on {dataset_name}",
+    )
     db.session.commit()
 
     return jsonify({"message": "Models trained and saved successfully.", "metrics": metrics}), 200
@@ -50,18 +82,29 @@ def train_ml_models():
 @ml_bp.route("/results", methods=["GET"])
 @role_required("admin", "officer")
 def list_detection_results():
+    current_user = get_current_user()
     prediction_filter = (request.args.get("prediction") or "").strip()
     risk_filter = (request.args.get("risk_level") or "").strip()
 
-    query = DetectionResult.query
+    base_query = DetectionResult.query
+    if current_user.role == "officer":
+        if not current_user.officer_profile:
+            base_query = base_query.filter(False)
+        else:
+            assigned_detection_ids = db.session.query(Investigation.detection_id).filter_by(
+                officer_db_id=current_user.officer_profile.id
+            )
+            base_query = base_query.filter(DetectionResult.id.in_(assigned_detection_ids))
+
+    query = base_query
     if prediction_filter:
         query = query.filter(DetectionResult.prediction == prediction_filter)
     if risk_filter:
         query = query.filter(DetectionResult.risk_level == risk_filter)
 
     results = query.order_by(DetectionResult.detection_date.desc(), DetectionResult.id.desc()).limit(250).all()
-    normal_count = DetectionResult.query.filter_by(prediction="Normal").count()
-    suspicious_count = DetectionResult.query.filter_by(prediction="Suspicious").count()
+    normal_count = base_query.filter(DetectionResult.prediction == "Normal").count()
+    suspicious_count = base_query.filter(DetectionResult.prediction == "Suspicious").count()
 
     return jsonify({
         "results": [r.to_dict() for r in results],

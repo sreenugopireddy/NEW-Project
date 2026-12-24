@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { NavLink, useNavigate } from "react-router-dom";
+import { NavLink, useNavigate, Link } from "react-router-dom";
 import {
   Bell,
   Sun,
@@ -8,6 +8,7 @@ import {
   Menu,
   X,
   CheckCheck,
+  Settings,
 } from "lucide-react";
 import Logo from "../components/Logo";
 import { useAuth } from "../context/AuthContext";
@@ -22,6 +23,13 @@ export default function DashboardLayout({ navItems, title, children }) {
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
+
+  const profilePath =
+    user?.role === "admin"
+      ? "/admin/settings"
+      : user?.role === "officer"
+      ? "/officer/settings"
+      : "/consumer/settings";
 
   const loadNotifications = async () => {
     try {
@@ -49,29 +57,28 @@ export default function DashboardLayout({ navItems, title, children }) {
 
   return (
     <div className="min-h-screen flex bg-slate-50 dark:bg-navy-950 text-slate-900 dark:text-slate-100">
-      {/* Mobile overlay */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 bg-black/50 z-30 lg:hidden"
+          className="fixed inset-0 bg-slate-950/50 z-30 lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
       {/* Sidebar */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 gradient-navy text-white flex flex-col transition-transform duration-200 ${
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 navy-header text-white flex flex-col border-r border-slate-800 transition-transform duration-200 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
         }`}
       >
         <div className="h-16 px-5 flex items-center justify-between border-b border-white/10">
           <Logo lightText />
-          <button onClick={() => setSidebarOpen(false)} className="lg:hidden text-slate-300">
+          <button onClick={() => setSidebarOpen(false)} aria-label="Close menu" className="lg:hidden text-slate-300">
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="px-4 py-3 border-b border-white/10">
-          <p className="text-xs uppercase tracking-wider text-sky-400 font-semibold">
+        <div className="px-4 py-3.5 border-b border-white/10">
+          <p className="text-[11px] uppercase tracking-wider text-sky-400 font-semibold">
             {user?.role} Portal
           </p>
           <p className="text-sm font-medium truncate mt-0.5">{user?.full_name}</p>
@@ -88,9 +95,9 @@ export default function DashboardLayout({ navItems, title, children }) {
                 end={item.end}
                 onClick={() => setSidebarOpen(false)}
                 className={({ isActive }) =>
-                  `flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-colors ${
+                  `flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors ${
                     isActive
-                      ? "bg-sky-500/20 text-sky-300 border border-sky-400/30"
+                      ? "bg-sky-600 text-white"
                       : "text-slate-300 hover:bg-white/5 hover:text-white"
                   }`
                 }
@@ -102,10 +109,22 @@ export default function DashboardLayout({ navItems, title, children }) {
           })}
         </nav>
 
-        <div className="p-3 border-t border-white/10">
+        <div className="p-3 border-t border-white/10 space-y-1">
+          <NavLink
+            to={profilePath}
+            onClick={() => setSidebarOpen(false)}
+            className={({ isActive }) =>
+              `flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
+                isActive ? "bg-sky-600 text-white" : "text-slate-300 hover:bg-white/5 hover:text-white"
+              }`
+            }
+          >
+            <Settings className="w-4 h-4" />
+            <span>Profile &amp; Settings</span>
+          </NavLink>
           <button
             onClick={handleLogout}
-            className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-rose-300 hover:bg-rose-500/10 transition-colors"
+            className="w-full flex items-center gap-3 px-3.5 py-2 rounded-lg text-sm font-medium text-rose-300 hover:bg-rose-500/10 transition-colors"
           >
             <LogOut className="w-4 h-4" />
             <span>Sign Out</span>
@@ -119,20 +138,22 @@ export default function DashboardLayout({ navItems, title, children }) {
           <div className="flex items-center gap-3">
             <button
               onClick={() => setSidebarOpen(true)}
+              aria-label="Open menu"
               className="lg:hidden p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-navy-800"
             >
               <Menu className="w-5 h-5" />
             </button>
-            <h1 className="text-lg font-semibold tracking-tight truncate">{title}</h1>
+            <span className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate">{title}</span>
           </div>
 
           <div className="flex items-center gap-2 relative">
             <button
               onClick={toggleTheme}
               title="Toggle theme"
-              className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-navy-800 text-slate-600 dark:text-slate-300"
+              aria-label="Toggle theme"
+              className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-navy-800 text-slate-600 dark:text-slate-300"
             >
-              {dark ? <Sun className="w-5 h-5" /> : <Moon className="w-5 h-5" />}
+              {dark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
             <button
@@ -140,23 +161,31 @@ export default function DashboardLayout({ navItems, title, children }) {
                 setNotifOpen((o) => !o);
                 loadNotifications();
               }}
-              className="relative p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-navy-800 text-slate-600 dark:text-slate-300"
+              aria-label="Notifications"
+              className="relative p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-navy-800 text-slate-600 dark:text-slate-300"
             >
-              <Bell className="w-5 h-5" />
+              <Bell className="w-4 h-4" />
               {unreadCount > 0 && (
-                <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-sky-500 text-white text-[10px] font-bold flex items-center justify-center">
+                <span className="absolute -top-0.5 -right-0.5 w-4 h-4 rounded-full bg-sky-600 text-white text-[10px] font-bold flex items-center justify-center">
                   {unreadCount > 9 ? "9+" : unreadCount}
                 </span>
               )}
             </button>
 
+            <Link
+              to={profilePath}
+              className="hidden sm:inline-flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-navy-800"
+            >
+              <span>{user?.full_name}</span>
+            </Link>
+
             {notifOpen && (
-              <div className="absolute right-0 top-12 w-80 sm:w-96 bg-white dark:bg-navy-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl z-50 overflow-hidden">
+              <div className="absolute right-0 top-12 w-80 sm:w-96 bg-white dark:bg-navy-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg z-50 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
                   <span className="font-semibold text-sm">Notifications</span>
                   <button
                     onClick={markAllRead}
-                    className="text-xs text-sky-500 hover:underline flex items-center gap-1"
+                    className="text-xs text-sky-600 hover:underline flex items-center gap-1"
                   >
                     <CheckCheck className="w-3.5 h-3.5" /> Mark all read
                   </button>
@@ -169,7 +198,7 @@ export default function DashboardLayout({ navItems, title, children }) {
                       <div
                         key={n.id}
                         className={`p-3 text-xs ${
-                          n.is_read ? "opacity-70" : "bg-sky-50/50 dark:bg-sky-900/10"
+                          n.is_read ? "opacity-75" : "bg-sky-50/60 dark:bg-sky-900/15"
                         }`}
                       >
                         <div className="flex items-center justify-between font-semibold">
@@ -188,7 +217,7 @@ export default function DashboardLayout({ navItems, title, children }) {
           </div>
         </header>
 
-        <main className="flex-1 p-4 lg:p-8 max-w-[1440px] w-full mx-auto">{children}</main>
+        <main className="flex-1 p-4 lg:p-8 max-w-[1400px] w-full mx-auto">{children}</main>
       </div>
     </div>
   );

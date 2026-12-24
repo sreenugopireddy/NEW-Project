@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import date, timedelta
+from datetime import date
 import numpy as np
 from flask import current_app
 from app.extensions import db
@@ -41,6 +41,7 @@ def seed_database():
         email="admin@smartgrid.ai",
         role="admin",
         is_active=True,
+        email_verified=True,
     )
     admin.set_password("Admin@123")
     db.session.add(admin)
@@ -52,7 +53,7 @@ def seed_database():
     ]
     officer_objs = []
     for code, name, email, phone, zone, desig in officers_data:
-        u = User(user_code=code, full_name=name, email=email, role="officer", is_active=True)
+        u = User(user_code=code, full_name=name, email=email, role="officer", is_active=True, email_verified=True)
         u.set_password("Officer@123")
         db.session.add(u)
         db.session.flush()
@@ -79,7 +80,7 @@ def seed_database():
     latest_readings_for_ml = []
 
     for cid, name, email, phone, addr, meter, ctype, load, is_anom in sample_consumers:
-        u = User(user_code=cid, full_name=name, email=email, role="consumer", is_active=True)
+        u = User(user_code=cid, full_name=name, email=email, role="consumer", is_active=True, email_verified=True)
         u.set_password("Consumer@123")
         db.session.add(u)
         db.session.flush()

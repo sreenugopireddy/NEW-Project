@@ -1,0 +1,7 @@
+{
+  "name": "smartgrid-ai-backend-launcher",
+  "private": true,
+  "scripts": {
+    "dev": "node dev.js"
+  }
+}

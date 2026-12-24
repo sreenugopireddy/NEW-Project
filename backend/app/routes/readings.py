@@ -1,14 +1,140 @@
 import io
-from datetime import datetime
+import math
+from datetime import date, datetime, timedelta
 import pandas as pd
 from flask import Blueprint, request, jsonify
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from app.extensions import db
-from app.models import Consumer, MeterReading
-from app.utils.auth_utils import role_required, get_current_user
+from app.models import Bill, Consumer, DetectionResult, MeterReading
+from app.utils.auth_utils import role_required, get_current_user, get_assigned_consumer_ids
 from app.utils.audit import log_activity
 from app.services.billing_service import calculate_bill_amount, generate_bill_for_reading
 
 readings_bp = Blueprint("readings", __name__)
+
+
+def _parse_reading_date(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        reading_date = date.fromisoformat(value)
+    except ValueError:
+        return None
+    if reading_date.isoformat() != value or reading_date > date.today():
+        return None
+    return reading_date
+
+
+def _parse_counter(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def _parse_event_flag(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    if str(value).strip() not in ("0", "1") or parsed not in (0, 1):
+        return None
+    return parsed
+
+
+def _resolve_consumer(data):
+    consumer_db_id = data.get("consumer_db_id")
+    consumer_id = data.get("consumer_id")
+    consumer = None
+
+    if consumer_db_id is not None and consumer_db_id != "":
+        if isinstance(consumer_db_id, bool):
+            return None, "consumer_db_id must be a valid integer.", 400
+        try:
+            parsed_id = int(consumer_db_id)
+        except (TypeError, ValueError):
+            return None, "consumer_db_id must be a valid integer.", 400
+        if str(consumer_db_id).strip() not in (str(parsed_id), f"+{parsed_id}"):
+            return None, "consumer_db_id must be a valid integer.", 400
+        consumer = db.session.get(Consumer, parsed_id)
+        if consumer is None:
+            return None, "Consumer not found.", 404
+
+    if consumer_id is not None:
+        if not isinstance(consumer_id, str) or not consumer_id.strip():
+            return None, "consumer_id must be a non-empty ID.", 400
+        by_public_id = Consumer.query.filter_by(consumer_id=consumer_id.strip()).first()
+        if consumer is not None and (
+            by_public_id is None or by_public_id.id != consumer.id
+        ):
+            return None, "consumer_id and consumer_db_id do not match.", 400
+        if consumer is None:
+            consumer = by_public_id
+
+    if consumer is None:
+        return None, "Valid consumer is required.", 404
+
+    meter_number = data.get("meter_number")
+    meter_id = data.get("meter_id")
+    if meter_number is not None and meter_id is not None and meter_number != meter_id:
+        return None, "meter_number and meter_id do not match.", 400
+    meter_number = meter_number if meter_number is not None else meter_id
+    if meter_number is not None:
+        if not isinstance(meter_number, str) or meter_number.strip() != consumer.meter_number:
+            return None, "Meter ID does not match the selected consumer.", 400
+    return consumer, None, None
+
+
+def _has_duplicate_reading(consumer, reading_date, exclude_id=None):
+    query = MeterReading.query.filter(
+        MeterReading.reading_date == reading_date,
+        or_(
+            MeterReading.consumer_db_id == consumer.id,
+            MeterReading.meter_number == consumer.meter_number,
+        ),
+    )
+    if exclude_id is not None:
+        query = query.filter(MeterReading.id != exclude_id)
+    return query.first() is not None
+
+
+def _refresh_previous_month_units(consumer_db_id):
+    previous_units = None
+    readings = MeterReading.query.filter_by(
+        consumer_db_id=consumer_db_id
+    ).order_by(MeterReading.reading_date.asc(), MeterReading.id.asc()).all()
+    for reading in readings:
+        reading.previous_month_units = (
+            previous_units if previous_units is not None else reading.units_consumed
+        )
+        previous_units = reading.units_consumed
+
+
+def _update_linked_demo_bills(reading, bills):
+    calculation = calculate_bill_amount(
+        reading.units_consumed, reading.consumer.connection_type
+    )
+    reading.billing_amount = calculation["total_amount"]
+    billing_month = reading.reading_date.strftime("%Y-%m")
+    bill_number = f"BILL-{reading.consumer.consumer_id}-{billing_month}-{reading.id}"
+    for bill in bills:
+        bill.bill_number = bill_number
+        bill.consumer_db_id = reading.consumer_db_id
+        bill.billing_month = billing_month
+        bill.units_consumed = reading.units_consumed
+        bill.rate_per_unit = calculation["rate_per_unit"]
+        bill.fixed_charge = calculation["fixed_charge"]
+        bill.tax_amount = calculation["tax_amount"]
+        bill.total_amount = calculation["total_amount"]
+        bill.due_date = reading.reading_date + timedelta(days=15)
 
 
 @readings_bp.route("", methods=["GET"])
@@ -23,8 +149,15 @@ def list_readings():
         if not current_user.consumer_profile:
             return jsonify({"readings": []}), 200
         query = query.filter(MeterReading.consumer_db_id == current_user.consumer_profile.id)
-    elif consumer_db_id:
-        query = query.filter(MeterReading.consumer_db_id == int(consumer_db_id))
+    elif current_user.role == "officer":
+        query = query.filter(MeterReading.consumer_db_id.in_(get_assigned_consumer_ids(current_user)))
+
+    if consumer_db_id:
+        try:
+            consumer_db_id = int(consumer_db_id)
+        except ValueError:
+            return jsonify({"error": "consumer_db_id must be an integer."}), 400
+        query = query.filter(MeterReading.consumer_db_id == consumer_db_id)
 
     if month:
         query = query.filter(db.func.strftime("%Y-%m", MeterReading.reading_date) == month)
@@ -33,56 +166,64 @@ def list_readings():
     return jsonify({"readings": [r.to_dict() for r in readings]}), 200
 
 
+@readings_bp.route("/<int:reading_id>", methods=["GET"])
+@role_required("admin", "officer", "consumer")
+def get_reading(reading_id):
+    current_user = get_current_user()
+    reading = db.session.get(MeterReading, reading_id)
+    if not reading:
+        return jsonify({"error": "Meter reading not found."}), 404
+    if current_user.role == "consumer" and (
+        not current_user.consumer_profile
+        or reading.consumer_db_id != current_user.consumer_profile.id
+    ):
+        return jsonify({"error": "Forbidden: cannot access another consumer's reading."}), 403
+    if current_user.role == "officer" and not MeterReading.query.filter(
+        MeterReading.id == reading.id,
+        MeterReading.consumer_db_id.in_(get_assigned_consumer_ids(current_user)),
+    ).first():
+        return jsonify({"error": "Forbidden: reading is outside your assigned cases."}), 403
+    return jsonify({"reading": reading.to_dict()}), 200
+
+
 @readings_bp.route("", methods=["POST"])
 @role_required("admin")
 def create_reading():
     current_user = get_current_user()
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "A JSON reading object is required."}), 400
 
-    consumer_db_id = data.get("consumer_db_id")
-    consumer_id_str = (data.get("consumer_id") or "").strip()
-    consumer = None
-    if consumer_db_id:
-        consumer = Consumer.query.get(int(consumer_db_id))
-    elif consumer_id_str:
-        consumer = Consumer.query.filter_by(consumer_id=consumer_id_str).first()
+    consumer, consumer_error, status_code = _resolve_consumer(data)
+    if consumer_error:
+        return jsonify({"error": consumer_error}), status_code
 
-    if not consumer:
-        return jsonify({"error": "Valid consumer is required."}), 404
-
-    try:
-        prev_reading = float(data.get("previous_reading"))
-        curr_reading = float(data.get("current_reading"))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Numeric previous_reading and current_reading are required."}), 400
-
-    if prev_reading < 0 or curr_reading < 0:
-        return jsonify({"error": "Meter readings cannot be negative."}), 400
+    prev_reading = _parse_counter(data.get("previous_reading"))
+    curr_reading = _parse_counter(data.get("current_reading"))
+    if prev_reading is None or curr_reading is None:
+        return jsonify({"error": "Non-negative numeric previous_reading and current_reading are required."}), 400
     if curr_reading < prev_reading:
         return jsonify({"error": "Invalid reading: Current reading cannot be less than previous reading."}), 400
 
-    reading_date_str = (data.get("reading_date") or "").strip()
-    try:
-        reading_date = datetime.strptime(reading_date_str, "%Y-%m-%d").date()
-    except ValueError:
-        return jsonify({"error": "Valid reading_date (YYYY-MM-DD) is required."}), 400
+    reading_date_str = data.get("reading_date")
+    reading_date = _parse_reading_date(reading_date_str)
+    if reading_date is None:
+        return jsonify({"error": "Valid non-future reading_date (YYYY-MM-DD) is required."}), 400
 
-    # Duplicate detection
-    dup = MeterReading.query.filter_by(consumer_db_id=consumer.id, reading_date=reading_date).first()
-    if dup:
+    if _has_duplicate_reading(consumer, reading_date):
         return jsonify({"error": f"Duplicate reading: a reading already exists for {consumer.consumer_id} on {reading_date_str}."}), 409
 
     units_consumed = round(curr_reading - prev_reading, 2)
-    last_reading = (
-        MeterReading.query.filter(
-            MeterReading.consumer_db_id == consumer.id,
-            MeterReading.reading_date < reading_date,
-        )
-        .order_by(MeterReading.reading_date.desc())
-        .first()
-    )
-    prev_month_units = float(data.get("previous_month_units") or (last_reading.units_consumed if last_reading else units_consumed))
-    meter_event_flag = int(data.get("meter_event_flag") or 0)
+    if "units_consumed" in data:
+        supplied_units = _parse_counter(data["units_consumed"])
+        if supplied_units is None or round(supplied_units, 2) != units_consumed:
+            return jsonify({"error": "units_consumed must equal current_reading minus previous_reading."}), 400
+    meter_event_flag = _parse_event_flag(data.get("meter_event_flag", 0))
+    if meter_event_flag is None:
+        return jsonify({"error": "meter_event_flag must be 0 or 1."}), 400
+    generate_bill = data.get("generate_bill", True)
+    if not isinstance(generate_bill, bool):
+        return jsonify({"error": "generate_bill must be a boolean."}), 400
     bill_calc = calculate_bill_amount(units_consumed, consumer.connection_type)
 
     reading = MeterReading(
@@ -91,20 +232,23 @@ def create_reading():
         previous_reading=prev_reading,
         current_reading=curr_reading,
         units_consumed=units_consumed,
-        previous_month_units=prev_month_units,
+        previous_month_units=units_consumed,
         reading_date=reading_date,
         billing_amount=bill_calc["total_amount"],
         meter_event_flag=meter_event_flag,
         source="manual",
     )
     db.session.add(reading)
-    db.session.flush()
-
-    if data.get("generate_bill", True):
-        generate_bill_for_reading(consumer, reading)
-
-    log_activity(current_user, "Added Meter Reading", f"{consumer.consumer_id} on {reading_date_str}: {units_consumed} kWh")
-    db.session.commit()
+    try:
+        db.session.flush()
+        _refresh_previous_month_units(consumer.id)
+        if generate_bill:
+            generate_bill_for_reading(consumer, reading)
+        log_activity(current_user, "Added Meter Reading", f"{consumer.consumer_id} on {reading_date_str}: {units_consumed} kWh")
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "A reading already exists for this meter and date."}), 409
     return jsonify({"reading": reading.to_dict(), "message": "Meter reading recorded successfully."}), 201
 
 
@@ -112,26 +256,113 @@ def create_reading():
 @role_required("admin")
 def update_reading(reading_id):
     current_user = get_current_user()
-    reading = MeterReading.query.get_or_404(reading_id)
-    data = request.get_json(silent=True) or {}
+    reading = db.session.get(MeterReading, reading_id)
+    if not reading:
+        return jsonify({"error": "Meter reading not found."}), 404
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not data:
+        return jsonify({"error": "A non-empty JSON reading object is required."}), 400
 
-    prev_reading = float(data.get("previous_reading", reading.previous_reading))
-    curr_reading = float(data.get("current_reading", reading.current_reading))
-    if prev_reading < 0 or curr_reading < 0 or curr_reading < prev_reading:
-        return jsonify({"error": "Invalid readings: current reading must be >= previous reading and non-negative."}), 400
+    consumer = reading.consumer
+    if "consumer_db_id" in data:
+        consumer_db_id = data["consumer_db_id"]
+        if isinstance(consumer_db_id, bool):
+            return jsonify({"error": "consumer_db_id must be a valid integer."}), 400
+        try:
+            parsed_consumer_id = int(consumer_db_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "consumer_db_id must be a valid integer."}), 400
+        if parsed_consumer_id != reading.consumer_db_id:
+            return jsonify({"error": "A reading cannot be reassigned to another consumer."}), 400
+    if "consumer_id" in data and (
+        not isinstance(data["consumer_id"], str)
+        or data["consumer_id"].strip() != consumer.consumer_id
+    ):
+        return jsonify({"error": "consumer_id does not match this reading."}), 400
+    meter_number = data.get("meter_number")
+    meter_id = data.get("meter_id")
+    if meter_number is not None and meter_id is not None and meter_number != meter_id:
+        return jsonify({"error": "meter_number and meter_id do not match."}), 400
+    meter_number = meter_number if meter_number is not None else meter_id
+    if meter_number is not None and (
+        not isinstance(meter_number, str) or meter_number.strip() != reading.meter_number
+    ):
+        return jsonify({"error": "Meter ID does not match this reading's consumer."}), 400
 
+    reading_date = _parse_reading_date(
+        data.get("reading_date", reading.reading_date.isoformat())
+    )
+    if reading_date is None:
+        return jsonify({"error": "Valid non-future reading_date (YYYY-MM-DD) is required."}), 400
+    if _has_duplicate_reading(consumer, reading_date, exclude_id=reading.id):
+        return jsonify({"error": "A reading already exists for this meter and date."}), 409
+
+    prev_reading = _parse_counter(data.get("previous_reading", reading.previous_reading))
+    curr_reading = _parse_counter(data.get("current_reading", reading.current_reading))
+    if prev_reading is None or curr_reading is None:
+        return jsonify({"error": "Non-negative numeric previous_reading and current_reading are required."}), 400
+    if curr_reading < prev_reading:
+        return jsonify({"error": "Current reading cannot be less than previous reading."}), 400
+    units_consumed = round(curr_reading - prev_reading, 2)
+    if "units_consumed" in data:
+        supplied_units = _parse_counter(data["units_consumed"])
+        if supplied_units is None or round(supplied_units, 2) != units_consumed:
+            return jsonify({"error": "units_consumed must equal current_reading minus previous_reading."}), 400
+
+    meter_event_flag = _parse_event_flag(
+        data.get("meter_event_flag", reading.meter_event_flag)
+    )
+    if meter_event_flag is None:
+        return jsonify({"error": "meter_event_flag must be 0 or 1."}), 400
+
+    linked_bills = Bill.query.filter_by(reading_id=reading.id).all()
+    if any(
+        not bill.is_demo_billing or bill.payment_status != "Unpaid"
+        for bill in linked_bills
+    ):
+        return jsonify({
+            "error": "This reading cannot be edited because it is linked to a paid or non-demonstration bill."
+        }), 409
+
+    reading.reading_date = reading_date
     reading.previous_reading = prev_reading
     reading.current_reading = curr_reading
-    reading.units_consumed = round(curr_reading - prev_reading, 2)
-    if "meter_event_flag" in data:
-        reading.meter_event_flag = int(data["meter_event_flag"])
-
-    bill_calc = calculate_bill_amount(reading.units_consumed, reading.consumer.connection_type)
-    reading.billing_amount = bill_calc["total_amount"]
-
-    log_activity(current_user, "Updated Meter Reading", f"Updated reading #{reading.id} ({reading.units_consumed} kWh)")
-    db.session.commit()
+    reading.units_consumed = units_consumed
+    reading.meter_event_flag = meter_event_flag
+    try:
+        db.session.flush()
+        _refresh_previous_month_units(reading.consumer_db_id)
+        _update_linked_demo_bills(reading, linked_bills)
+        log_activity(current_user, "Updated Meter Reading", f"Updated reading #{reading.id} ({reading.units_consumed} kWh)")
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "The reading conflicts with existing meter or bill data."}), 409
     return jsonify({"reading": reading.to_dict(), "message": "Reading updated successfully."}), 200
+
+
+@readings_bp.route("/<int:reading_id>", methods=["DELETE"])
+@role_required("admin")
+def delete_reading(reading_id):
+    current_user = get_current_user()
+    reading = db.session.get(MeterReading, reading_id)
+    if not reading:
+        return jsonify({"error": "Meter reading not found."}), 404
+
+    consumer_db_id = reading.consumer_db_id
+    # Keep bill and detection history while detaching it from the deleted reading.
+    Bill.query.filter_by(reading_id=reading.id).update(
+        {Bill.reading_id: None}, synchronize_session=False
+    )
+    DetectionResult.query.filter_by(reading_id=reading.id).update(
+        {DetectionResult.reading_id: None}, synchronize_session=False
+    )
+    db.session.delete(reading)
+    db.session.flush()
+    _refresh_previous_month_units(consumer_db_id)
+    log_activity(current_user, "Deleted Meter Reading", f"Deleted reading #{reading_id}")
+    db.session.commit()
+    return jsonify({"message": "Meter reading deleted; related billing and detection history was preserved."}), 200
 
 
 @readings_bp.route("/import-csv", methods=["POST"])

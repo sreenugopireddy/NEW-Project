@@ -17,7 +17,7 @@ from app.models import (
     Complaint,
     ActivityLog,
 )
-from app.utils.auth_utils import role_required, get_current_user
+from app.utils.auth_utils import role_required, get_current_user, get_assigned_consumer_ids
 
 reports_bp = Blueprint("reports", __name__)
 
@@ -59,7 +59,115 @@ def dashboard_stats():
             "monthly_usage": monthly_usage,
         }), 200
 
-    # Admin & Officer dashboard stats from real DB records
+    if current_user.role == "officer":
+        officer = current_user.officer_profile
+        if not officer:
+            return jsonify({
+                "kpis": {
+                    "total_consumers": 0,
+                    "total_units": 0,
+                    "normal_consumers": 0,
+                    "suspicious_cases": 0,
+                    "pending_investigations": 0,
+                    "total_billing_amount": 0,
+                },
+                "monthly_consumption": [],
+                "monthly_alerts": [],
+                "classification_split": [
+                    {"name": "Normal", "value": 0},
+                    {"name": "Suspicious", "value": 0},
+                ],
+                "recent_activities": [],
+                "recent_detections": [],
+                "pending_cases": [],
+                "recent_complaints": [],
+            }), 200
+
+        consumer_ids = get_assigned_consumer_ids(current_user)
+        detection_query = DetectionResult.query.join(
+            Investigation, Investigation.detection_id == DetectionResult.id
+        ).filter(Investigation.officer_db_id == officer.id)
+        normal_cases = detection_query.filter(DetectionResult.prediction == "Normal").count()
+        suspicious_cases = detection_query.filter(DetectionResult.prediction == "Suspicious").count()
+        total_consumers = Consumer.query.filter(Consumer.id.in_(consumer_ids)).count()
+        total_units = round(db.session.query(
+            func.coalesce(func.sum(MeterReading.units_consumed), 0.0)
+        ).filter(MeterReading.consumer_db_id.in_(consumer_ids)).scalar(), 2)
+        total_billing = round(db.session.query(
+            func.coalesce(func.sum(Bill.total_amount), 0.0)
+        ).filter(Bill.consumer_db_id.in_(consumer_ids)).scalar(), 2)
+        pending_investigations = Investigation.query.filter(
+            Investigation.officer_db_id == officer.id,
+            Investigation.status.in_(["Pending", "Assigned", "Under Investigation"]),
+        ).count()
+
+        monthly_rows = (
+            db.session.query(
+                func.strftime("%Y-%m", MeterReading.reading_date).label("month"),
+                func.sum(MeterReading.units_consumed).label("units"),
+            )
+            .filter(MeterReading.consumer_db_id.in_(consumer_ids))
+            .group_by("month")
+            .order_by("month")
+            .all()
+        )
+        monthly_consumption = [{"month": row.month, "units": round(float(row.units), 2)} for row in monthly_rows]
+        alert_rows = (
+            db.session.query(
+                func.strftime("%Y-%m", DetectionResult.detection_date).label("month"),
+                func.count(DetectionResult.id).label("alerts"),
+            )
+            .join(Investigation, Investigation.detection_id == DetectionResult.id)
+            .filter(
+                Investigation.officer_db_id == officer.id,
+                DetectionResult.prediction == "Suspicious",
+            )
+            .group_by("month")
+            .order_by("month")
+            .all()
+        )
+
+        return jsonify({
+            "kpis": {
+                "total_consumers": total_consumers,
+                "total_units": total_units,
+                "normal_consumers": normal_cases,
+                "suspicious_cases": suspicious_cases,
+                "pending_investigations": pending_investigations,
+                "total_billing_amount": total_billing,
+            },
+            "monthly_consumption": monthly_consumption,
+            "monthly_alerts": [{"month": row.month, "alerts": int(row.alerts)} for row in alert_rows],
+            "classification_split": [
+                {"name": "Normal", "value": normal_cases},
+                {"name": "Suspicious", "value": suspicious_cases},
+            ],
+            "recent_activities": [
+                activity.to_dict()
+                for activity in ActivityLog.query.filter_by(user_id=current_user.id)
+                .order_by(ActivityLog.created_at.desc()).limit(8).all()
+            ],
+            "recent_detections": [
+                detection.to_dict()
+                for detection in detection_query.order_by(
+                    DetectionResult.detection_date.desc()
+                ).limit(6).all()
+            ],
+            "pending_cases": [
+                case.to_dict()
+                for case in Investigation.query.filter(
+                    Investigation.officer_db_id == officer.id,
+                    Investigation.status != "Closed",
+                ).order_by(Investigation.created_at.desc()).limit(6).all()
+            ],
+            "recent_complaints": [
+                complaint.to_dict()
+                for complaint in Complaint.query.filter_by(assigned_officer_id=officer.id)
+                .order_by(Complaint.created_at.desc()).limit(6).all()
+            ],
+        }), 200
+
+    # Admin dashboard stats from real DB records
     total_consumers = Consumer.query.count()
     total_units = round(db.session.query(func.coalesce(func.sum(MeterReading.units_consumed), 0.0)).scalar(), 2)
     total_billing = round(db.session.query(func.coalesce(func.sum(Bill.total_amount), 0.0)).scalar(), 2)
@@ -123,9 +231,12 @@ def dashboard_stats():
 @reports_bp.route("/export", methods=["GET"])
 @role_required("admin", "officer")
 def export_report():
+    current_user = get_current_user()
     report_type = (request.args.get("type") or "suspicious").strip()
     fmt = (request.args.get("format") or "csv").strip().lower()
     consumer_id = (request.args.get("consumer_id") or "").strip()
+    officer = current_user.officer_profile if current_user.role == "officer" else None
+    assigned_consumer_ids = get_assigned_consumer_ids(current_user) if current_user.role == "officer" else None
 
     rows = []
     title = "SmartGrid AI Report"
@@ -133,6 +244,8 @@ def export_report():
     if report_type == "usage":
         title = "Consumer-wise Electricity Usage Report"
         query = MeterReading.query
+        if current_user.role == "officer":
+            query = query.filter(MeterReading.consumer_db_id.in_(assigned_consumer_ids))
         if consumer_id:
             c = Consumer.query.filter_by(consumer_id=consumer_id).first()
             if c:
@@ -147,7 +260,10 @@ def export_report():
             })
     elif report_type == "investigations":
         title = "Suspicious Usage Investigation Report"
-        for i in Investigation.query.order_by(Investigation.created_at.desc()).all():
+        query = Investigation.query
+        if current_user.role == "officer":
+            query = query.filter(Investigation.officer_db_id == officer.id) if officer else query.filter(False)
+        for i in query.order_by(Investigation.created_at.desc()).all():
             rows.append({
                 "Case No": i.case_number,
                 "Consumer ID": i.consumer.consumer_id if i.consumer else "",
@@ -157,7 +273,10 @@ def export_report():
             })
     elif report_type == "billing":
         title = "Demonstration Billing Report"
-        for b in Bill.query.order_by(Bill.created_at.desc()).limit(300).all():
+        query = Bill.query
+        if current_user.role == "officer":
+            query = query.filter(Bill.consumer_db_id.in_(assigned_consumer_ids))
+        for b in query.order_by(Bill.created_at.desc()).limit(300).all():
             rows.append({
                 "Bill No": b.bill_number,
                 "Consumer ID": b.consumer.consumer_id if b.consumer else "",
@@ -168,7 +287,16 @@ def export_report():
             })
     else:
         title = "Suspicious Usage Detection Report"
-        for d in DetectionResult.query.filter_by(prediction="Suspicious").order_by(DetectionResult.detection_date.desc()).all():
+        query = DetectionResult.query.filter_by(prediction="Suspicious")
+        if current_user.role == "officer":
+            if officer:
+                assigned_detection_ids = db.session.query(Investigation.detection_id).filter_by(
+                    officer_db_id=officer.id
+                )
+                query = query.filter(DetectionResult.id.in_(assigned_detection_ids))
+            else:
+                query = query.filter(False)
+        for d in query.order_by(DetectionResult.detection_date.desc()).all():
             rows.append({
                 "Consumer ID": d.consumer.consumer_id if d.consumer else "",
                 "Model": d.model_used,
@@ -208,3 +336,33 @@ def export_report():
     df = pd.DataFrame(rows)
     csv_buf = io.BytesIO(df.to_csv(index=False).encode("utf-8"))
     return send_file(csv_buf, mimetype="text/csv", as_attachment=True, download_name=f"{report_type}_report.csv")
+
+
+@reports_bp.route("/activity-logs", methods=["GET"])
+@role_required("admin")
+def list_activity_logs():
+    search = (request.args.get("search") or "").strip()
+    page = max(1, int(request.args.get("page") or 1))
+    per_page = min(100, max(5, int(request.args.get("per_page") or 20)))
+
+    query = ActivityLog.query
+    if search:
+        like_term = f"%{search}%"
+        query = query.filter(
+            db.or_(
+                ActivityLog.actor_name.ilike(like_term),
+                ActivityLog.action.ilike(like_term),
+                ActivityLog.details.ilike(like_term),
+            )
+        )
+
+    pagination = query.order_by(ActivityLog.created_at.desc()).paginate(page=page, per_page=per_page, error_out=False)
+    return jsonify({
+        "logs": [a.to_dict() for a in pagination.items],
+        "pagination": {
+            "page": pagination.page,
+            "per_page": pagination.per_page,
+            "total": pagination.total,
+            "pages": pagination.pages,
+        },
+    }), 200

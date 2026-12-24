@@ -11,18 +11,20 @@ export function AuthProvider({ children }) {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(false);
 
+  const refreshMe = async () => {
+    const token = localStorage.getItem("smartgrid_token") || sessionStorage.getItem("smartgrid_token");
+    if (!token) return;
+    const res = await api.get("/auth/me");
+    setUser(res.data.user);
+    setProfile(res.data.profile);
+    const storage = localStorage.getItem("smartgrid_token") ? localStorage : sessionStorage;
+    storage.setItem("smartgrid_user", JSON.stringify(res.data.user));
+  };
+
   useEffect(() => {
     const token = localStorage.getItem("smartgrid_token") || sessionStorage.getItem("smartgrid_token");
     if (token && !profile) {
-      api
-        .get("/auth/me")
-        .then((res) => {
-          setUser(res.data.user);
-          setProfile(res.data.profile);
-        })
-        .catch(() => {
-          logout();
-        });
+      refreshMe().catch(() => logout());
     }
   }, []);
 
@@ -51,7 +53,7 @@ export function AuthProvider({ children }) {
       localStorage.setItem("smartgrid_user", JSON.stringify(userData));
       setUser(userData);
       setProfile(profData);
-      return userData;
+      return res.data;
     } finally {
       setLoading(false);
     }
@@ -67,7 +69,7 @@ export function AuthProvider({ children }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, profile, loading, login, registerConsumer, logout }}>
+    <AuthContext.Provider value={{ user, profile, loading, login, registerConsumer, logout, refreshMe }}>
       {children}
     </AuthContext.Provider>
   );

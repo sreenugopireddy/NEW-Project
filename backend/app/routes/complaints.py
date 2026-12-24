@@ -34,12 +34,21 @@ def create_complaint():
         return jsonify({"error": "Consumer profile not found."}), 404
 
     data = request.get_json(silent=True) or {}
-    category = (data.get("category") or "Billing Discrepancy").strip()
-    subject = (data.get("subject") or "").strip()
-    description = (data.get("description") or "").strip()
+    if not isinstance(data, dict):
+        return jsonify({"error": "A complaint object is required."}), 400
+    category = data.get("category", "Billing Discrepancy")
+    subject = data.get("subject", "")
+    description = data.get("description", "")
+    if not all(isinstance(value, str) for value in (category, subject, description)):
+        return jsonify({"error": "Category, subject, and description must be text."}), 400
+    category, subject, description = category.strip(), subject.strip(), description.strip()
 
+    if category not in ("Billing Discrepancy", "Meter Accuracy", "Power Fluctuation", "Other"):
+        return jsonify({"error": "Choose a valid complaint category."}), 400
     if not subject or not description:
         return jsonify({"error": "Subject and description are required."}), 400
+    if len(subject) > 160 or len(description) > 2000:
+        return jsonify({"error": "Subject must be 160 characters or fewer and description 2,000 or fewer."}), 400
 
     next_num = Complaint.query.count() + 5001
     ticket = f"CMP-{next_num}"
@@ -64,9 +73,11 @@ def create_complaint():
 
 @complaints_bp.route("/<int:complaint_id>", methods=["PUT"])
 @role_required("admin")
-def update_complaint(complaint_id):
+def update_complaint(complaint_id: int):
     current_user = get_current_user()
-    complaint = Complaint.query.get_or_404(complaint_id)
+    complaint = db.session.get(Complaint, complaint_id)
+    if not complaint:
+        return jsonify({"error": "Complaint not found."}), 404
     data = request.get_json(silent=True) or {}
 
     if "status" in data and data["status"] in ("Open", "In Progress", "Resolved", "Closed"):
@@ -74,7 +85,7 @@ def update_complaint(complaint_id):
     if "admin_response" in data:
         complaint.admin_response = data["admin_response"]
     if "assigned_officer_id" in data and data["assigned_officer_id"]:
-        officer = Officer.query.get(int(data["assigned_officer_id"]))
+        officer = db.session.get(Officer, int(data["assigned_officer_id"]))
         if officer:
             complaint.assigned_officer_id = officer.id
 

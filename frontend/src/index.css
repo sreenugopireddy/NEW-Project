@@ -5,13 +5,15 @@
 @layer base {
   body {
     font-family: "Inter", system-ui, -apple-system, sans-serif;
+    @apply bg-slate-50 text-slate-900 dark:bg-navy-950 dark:text-slate-100;
   }
 }
 
-.glass-card {
-  @apply bg-white/80 dark:bg-navy-900/75 backdrop-blur-md border border-slate-200/80 dark:border-slate-700/60 shadow-sm;
+/* Human-centred restrained utility surface */
+.surface-card {
+  @apply bg-white dark:bg-navy-900 border border-slate-200 dark:border-slate-800 shadow-sm;
 }
 
-.gradient-navy {
-  background: linear-gradient(135deg, #050b18 0%, #0a1628 50%, #0f2447 100%);
+.navy-header {
+  background-color: #0b162a;
 }

@@ -29,12 +29,30 @@ FEATURE_COLUMNS = [
     "meter_event_flag",
 ]
 
+FEATURE_COLUMN_ALIASES = {
+    "consumption": "units_consumed",
+    "consumption_units": "units_consumed",
+    "units": "units_consumed",
+    "previous_consumption": "previous_month_units",
+    "previous_units": "previous_month_units",
+    "prev_month_units": "previous_month_units",
+    "consumption_change_pct": "consumption_pct_change",
+    "percentage_change": "consumption_pct_change",
+    "average_consumption": "historical_avg_units",
+    "consumption_std": "consumption_variability",
+    "bill_amount": "billing_amount",
+    "load": "sanctioned_load",
+    "reading_diff": "reading_difference",
+    "event_flag": "meter_event_flag",
+}
+
 DATASET_SOURCES = [
     {
         "id": "synthetic_demo",
         "name": "SmartGrid Synthetic Consumer-Month Dataset (1,200 Records)",
         "type": "Synthetic Demonstration Data",
         "records": 1200,
+        "available_locally": True,
         "has_verified_labels": False,
         "notes": (
             "Clearly labelled synthetic consumer-month dataset generated for software demonstration. "
@@ -46,10 +64,11 @@ DATASET_SOURCES = [
         "name": "SGCC Electricity Theft Detection Dataset (Reference Schema)",
         "type": "Public Research Dataset (Supervised)",
         "reference_url": "https://github.com/henryRDlab/ElectricityTheftDetection",
-        "has_verified_labels": True,
+        "available_locally": False,
+        "has_verified_labels": False,
         "notes": (
-            "State Grid Corporation of China (SGCC) daily smart meter consumption records with theft labels. "
-            "Upload CSV via Dataset Management to train supervised experiments."
+            "Reference only; no SGCC dataset file was found locally. Verify the uploaded file's schema and "
+            "label definition before supervised experiments. Selecting this category does not verify labels."
         ),
     },
     {
@@ -57,6 +76,7 @@ DATASET_SOURCES = [
         "name": "London Smart Meter Consumption Dataset (Reference Schema)",
         "type": "Public Research Dataset (Unsupervised Analysis Only)",
         "reference_url": "https://zenodo.org/records/4656072",
+        "available_locally": False,
         "has_verified_labels": False,
         "notes": (
             "Useful for consumption trend and anomaly analysis, but contains NO verified electricity theft labels. "
@@ -141,22 +161,90 @@ def generate_synthetic_dataset(output_path: str, n_records: int = 1200, seed: in
     return df
 
 
-def preprocess_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Clean dataframe, remove duplicates, handle missing values, and validate numeric fields."""
-    initial_rows = len(df)
+def map_dataset_columns(df: pd.DataFrame, column_mapping: dict | None = None) -> pd.DataFrame:
+    """Map known feature aliases or explicit source columns onto the model schema."""
     df = df.copy()
+    df.columns = [str(column).strip() for column in df.columns]
+    if len(set(df.columns)) != len(df.columns):
+        raise ValueError("Dataset contains duplicate column names after trimming whitespace.")
+
+    if column_mapping is not None:
+        if not isinstance(column_mapping, dict):
+            raise ValueError("column_mapping must be an object mapping source columns to canonical names.")
+        allowed_targets = set(FEATURE_COLUMNS) | {
+            "label", "synthetic_anomaly_label", "is_synthetic",
+        }
+        for source, target in column_mapping.items():
+            if not isinstance(source, str) or not isinstance(target, str):
+                raise ValueError("Column mapping keys and values must be strings.")
+            if source not in df.columns:
+                raise ValueError(f"Mapped source column '{source}' is not present in the dataset.")
+            if target not in allowed_targets:
+                raise ValueError(f"'{target}' is not a supported canonical dataset column.")
+        df = df.rename(columns=column_mapping)
+
+    aliases = {
+        alias: canonical
+        for alias, canonical in FEATURE_COLUMN_ALIASES.items()
+        if canonical not in df.columns
+    }
+    canonical_names = {
+        column.lower(): column
+        for column in FEATURE_COLUMNS
+        if column not in df.columns
+    }
+    rename_aliases = {
+        column: aliases.get(
+            column.strip().lower().replace(" ", "_"),
+            canonical_names.get(column.strip().lower().replace(" ", "_")),
+        )
+        for column in df.columns
+        if (
+            column.strip().lower().replace(" ", "_") in aliases
+            or column.strip().lower().replace(" ", "_") in canonical_names
+        )
+    }
+    df = df.rename(columns=rename_aliases)
+    if len(set(df.columns)) != len(df.columns):
+        raise ValueError("Column mapping creates duplicate canonical columns.")
+    return df
+
+
+def preprocess_dataframe(
+    df: pd.DataFrame,
+    column_mapping: dict | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Validate schema, remove duplicate rows, and impute partial numeric gaps."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        raise ValueError("Dataset must contain at least one data row.")
+    df = map_dataset_columns(df, column_mapping)
+    missing_columns = [column for column in FEATURE_COLUMNS if column not in df.columns]
+    if missing_columns:
+        raise ValueError(
+            "Dataset is missing required model features: "
+            + ", ".join(missing_columns)
+            + ". Map source columns explicitly or provide the canonical feature names."
+        )
+
+    initial_rows = len(df)
     df = df.drop_duplicates()
     duplicates_removed = initial_rows - len(df)
-
-    missing_count = int(df[FEATURE_COLUMNS].isna().sum().sum()) if all(c in df.columns for c in FEATURE_COLUMNS) else 0
-
+    if df.empty:
+        raise ValueError("Dataset has no rows after duplicate removal.")
     for col in FEATURE_COLUMNS:
-        if col not in df.columns:
-            df[col] = 0.0
         df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    missing_count = max(missing_count, int(df[FEATURE_COLUMNS].isna().sum().sum()))
-    df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].fillna(df[FEATURE_COLUMNS].median(numeric_only=True)).fillna(0.0)
+    df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan)
+    missing_count = int(df[FEATURE_COLUMNS].isna().sum().sum())
+    all_missing = [column for column in FEATURE_COLUMNS if df[column].isna().all()]
+    if all_missing:
+        raise ValueError(
+            "Cannot impute feature columns with no numeric values: "
+            + ", ".join(all_missing)
+            + "."
+        )
+    df[FEATURE_COLUMNS] = df[FEATURE_COLUMNS].fillna(
+        df[FEATURE_COLUMNS].median(numeric_only=True)
+    )
 
     # Ensure non-negative units
     df["units_consumed"] = df["units_consumed"].clip(lower=0.0)
@@ -171,28 +259,69 @@ def preprocess_dataframe(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     return df, stats
 
 
-def train_models(dataset_path: str, models_dir: str, dataset_name: str = "synthetic_demo") -> dict:
+def train_models(
+    dataset_path: str,
+    models_dir: str,
+    dataset_name: str = "synthetic_demo",
+    dataset_type: str = "custom",
+    column_mapping: dict | None = None,
+    label_semantics_verified: bool = False,
+) -> dict:
     """Train Random Forest and Isolation Forest pipelines and save with Joblib."""
     os.makedirs(models_dir, exist_ok=True)
-    if not os.path.exists(dataset_path):
-        generate_synthetic_dataset(dataset_path)
+    if not os.path.isfile(dataset_path):
+        raise FileNotFoundError(f"Dataset file not found: {os.path.basename(dataset_path)}")
 
     raw_df = pd.read_csv(dataset_path)
-    df, prep_stats = preprocess_dataframe(raw_df)
+    df, prep_stats = preprocess_dataframe(raw_df, column_mapping)
 
     X = df[FEATURE_COLUMNS]
-    has_labels = "synthetic_anomaly_label" in df.columns or "label" in df.columns
     label_col = "synthetic_anomaly_label" if "synthetic_anomaly_label" in df.columns else ("label" if "label" in df.columns else None)
+    labels = pd.to_numeric(df[label_col], errors="coerce") if label_col else None
+    has_binary_labels = bool(
+        labels is not None
+        and labels.notna().all()
+        and set(labels.unique()) == {0, 1}
+    )
+    has_labels = has_binary_labels and (
+        label_col == "synthetic_anomaly_label" or label_semantics_verified
+    )
+    is_synthetic_evaluation = dataset_type == "synthetic" or bool(
+        not df.empty
+        and "is_synthetic" in df.columns
+        and df["is_synthetic"].fillna(False).astype(str).str.strip().str.lower()
+        .isin({"true", "1", "yes"}).all()
+    )
 
     metrics = {
         "dataset_name": dataset_name,
+        "dataset_type": dataset_type,
         "dataset_rows": len(df),
         "preprocessing": prep_stats,
         "trained_at": datetime.now(timezone.utc).isoformat(),
-        "is_synthetic_evaluation": bool(df.get("is_synthetic", pd.Series([True])).all()) if "is_synthetic" in df.columns else True,
+        "is_synthetic_evaluation": is_synthetic_evaluation,
+        "supervised_label_status": (
+            "usable_binary_labels" if has_labels else
+            "unavailable" if label_col is None else
+            "unverified_labels" if has_binary_labels else "unusable_labels"
+        ),
+        "supervised_training_blocked_reason": (
+            "Label column has binary values, but its theft semantics were not explicitly verified."
+            if has_binary_labels and not has_labels else None
+        ),
+        "label_source": (
+            "generated_synthetic_anomaly_label" if label_col == "synthetic_anomaly_label"
+            else "dataset_supplied_binary_label" if has_labels
+            else "dataset_supplied_binary_label_unverified" if has_binary_labels
+            else "no_usable_binary_label"
+        ),
+        "label_semantics_verified": bool(label_semantics_verified and has_labels),
         "disclaimer": (
             "Evaluation metrics are computed on demonstration/synthetic data and do not represent "
             "real-world utility theft detection accuracy. Suspicious alerts require field inspection."
+            if is_synthetic_evaluation else
+            "Metrics describe only the supplied dataset and do not establish real-world theft "
+            "detection accuracy. Suspicious alerts require field inspection."
         ),
     }
 
@@ -206,8 +335,8 @@ def train_models(dataset_path: str, models_dir: str, dataset_name: str = "synthe
     joblib.dump(iso_pipeline, os.path.join(models_dir, "isolation_forest.joblib"))
 
     # 2. Random Forest Classifier (supervised when labels exist)
-    if has_labels and label_col:
-        y = df[label_col].astype(int)
+    if has_labels and labels is not None:
+        y = labels.astype(int)
         X_train, X_test, y_train, y_test = train_test_split(
             X, y, test_size=0.25, random_state=42, stratify=y if y.nunique() > 1 else None
         )
@@ -250,7 +379,11 @@ def train_models(dataset_path: str, models_dir: str, dataset_name: str = "synthe
         metrics["isolation_forest"] = {
             "anomalies_flagged": int(iso_preds.sum()),
             "normal_count": int((iso_preds == 0).sum()),
-            "note": "No verified labels in dataset; unsupervised experimental anomaly alerts only.",
+            "note": (
+                "No usable binary labels in the dataset; unsupervised experimental anomaly alerts only."
+                if label_col else
+                "No labels in the dataset; unsupervised experimental anomaly alerts only."
+            ),
         }
 
     with open(os.path.join(models_dir, "model_metrics.json"), "w", encoding="utf-8") as f:
@@ -265,20 +398,28 @@ def load_or_train_models(models_dir: str, datasets_dir: str) -> dict:
     metrics_path = os.path.join(models_dir, "model_metrics.json")
     synth_path = os.path.join(datasets_dir, "synthetic_electricity_1200.csv")
 
-    if not (os.path.exists(rf_path) and os.path.exists(iso_path) and os.path.exists(metrics_path)):
+    if not (os.path.exists(iso_path) and os.path.exists(metrics_path)):
         return train_models(synth_path, models_dir, "synthetic_demo")
 
     with open(metrics_path, "r", encoding="utf-8") as f:
-        return json.load(f)
+        metrics = json.load(f)
+
+    if metrics.get("random_forest") and not os.path.exists(rf_path):
+        raise RuntimeError("The saved Random Forest model is missing; retrain the selected dataset.")
+    return metrics
 
 
 def predict_consumer_records(features_list: list[dict], models_dir: str, datasets_dir: str, algorithm: str = "ensemble") -> list[dict]:
     """Run trained ML models on consumer feature dictionaries and return structured predictions."""
-    load_or_train_models(models_dir, datasets_dir)
+    metrics = load_or_train_models(models_dir, datasets_dir)
     rf_path = os.path.join(models_dir, "random_forest.joblib")
     iso_path = os.path.join(models_dir, "isolation_forest.joblib")
 
-    rf_model = joblib.load(rf_path) if os.path.exists(rf_path) else None
+    rf_model = (
+        joblib.load(rf_path)
+        if os.path.exists(rf_path) and metrics.get("random_forest")
+        else None
+    )
     iso_model = joblib.load(iso_path)
 
     df = pd.DataFrame(features_list)
@@ -312,6 +453,10 @@ def predict_consumer_records(features_list: list[dict], models_dir: str, dataset
             score = iso_s
             is_suspicious = iso_flag or iso_s >= 0.6
             model_used = "Isolation Forest"
+        elif rf_model is None:
+            score = iso_s
+            is_suspicious = iso_flag or iso_s >= 0.6
+            model_used = "Isolation Forest (no usable supervised labels)"
         else:
             score = round(0.6 * rf_p + 0.4 * iso_s, 4)
             is_suspicious = (score >= 0.52) or (rf_p >= 0.55 and iso_flag)

@@ -10,6 +10,7 @@ env/
 instance/
 *.db
 *.sqlite3
+backend/uploads/
 
 # Node / Frontend
 frontend/node_modules/
@@ -22,9 +23,9 @@ frontend/.vite/
 backend/.env
 frontend/.env
 
-# OS & Temp
+# OS & Distribution Archives
 .DS_Store
 Thumbs.db
 *.tmp
 *.bak
-Smart-Electricity-Theft-Detection-Source.zip
+*.zip

@@ -1,0 +1,55 @@
+{
+  "dataset_name": "synthetic_electricity_1200.csv",
+  "dataset_type": "synthetic",
+  "dataset_rows": 1200,
+  "preprocessing": {
+    "initial_rows": 1200,
+    "cleaned_rows": 1200,
+    "duplicates_removed": 0,
+    "missing_values_handled": 0
+  },
+  "trained_at": "2026-12-12T09:34:22.338414+00:00",
+  "is_synthetic_evaluation": true,
+  "supervised_label_status": "usable_binary_labels",
+  "supervised_training_blocked_reason": null,
+  "label_source": "generated_synthetic_anomaly_label",
+  "label_semantics_verified": false,
+  "disclaimer": "Evaluation metrics are computed on demonstration/synthetic data and do not represent real-world utility theft detection accuracy. Suspicious alerts require field inspection.",
+  "random_forest": {
+    "accuracy": 0.99,
+    "precision": 1.0,
+    "recall": 0.8,
+    "f1_score": 0.8889,
+    "confusion_matrix": [
+      [
+        285,
+        0
+      ],
+      [
+        3,
+        12
+      ]
+    ],
+    "train_size": 900,
+    "test_size": 300,
+    "class_distribution": {
+      "0": 1138,
+      "1": 62
+    }
+  },
+  "isolation_forest": {
+    "precision": 0.1304,
+    "recall": 0.4,
+    "f1_score": 0.1967,
+    "confusion_matrix": [
+      [
+        245,
+        40
+      ],
+      [
+        9,
+        6
+      ]
+    ]
+  }
+}

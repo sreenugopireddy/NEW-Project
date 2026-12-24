@@ -1,0 +1,3 @@
+units_consumed,previous_month_units,consumption_pct_change,historical_avg_units,consumption_variability,billing_amount,sanctioned_load,reading_difference,meter_event_flag
+250.0,240,4.1,245,10,1700,5,250,0
+250.0,300,-50.0,290,45,800,5,150,1

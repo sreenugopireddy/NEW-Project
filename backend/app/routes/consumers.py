@@ -1,10 +1,13 @@
-from datetime import date, datetime
-from flask import Blueprint, request, jsonify
+import hashlib
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from flask import Blueprint, request, jsonify, current_app
 from sqlalchemy import or_
 from app.extensions import db
-from app.models import User, Consumer, Officer
-from app.utils.auth_utils import role_required, get_current_user
+from app.models import User, Consumer, Officer, Investigation, PasswordResetToken
+from app.utils.auth_utils import role_required, get_current_user, get_assigned_consumer_ids
 from app.utils.audit import log_activity
+from app.utils.email_service import send_email
 
 consumers_bp = Blueprint("consumers", __name__)
 
@@ -12,11 +15,14 @@ consumers_bp = Blueprint("consumers", __name__)
 @consumers_bp.route("", methods=["GET"])
 @role_required("admin", "officer")
 def list_consumers():
+    current_user = get_current_user()
     search = (request.args.get("search") or "").strip()
     connection_type = (request.args.get("connection_type") or "").strip()
     status = (request.args.get("status") or "").strip()
 
     query = Consumer.query
+    if current_user.role == "officer":
+        query = query.filter(Consumer.id.in_(get_assigned_consumer_ids(current_user)))
     if search:
         like_term = f"%{search}%"
         query = query.filter(
@@ -41,9 +47,17 @@ def list_consumers():
 @role_required("admin", "officer", "consumer")
 def get_consumer(consumer_db_id):
     current_user = get_current_user()
-    consumer = Consumer.query.get_or_404(consumer_db_id)
+    consumer = db.session.get(Consumer, consumer_db_id)
+    if not consumer:
+        return jsonify({"error": "Consumer not found."}), 404
     if current_user.role == "consumer" and consumer.user_id != current_user.id:
         return jsonify({"error": "Forbidden: cannot view another consumer's record"}), 403
+    if current_user.role == "officer":
+        if not current_user.officer_profile or not Investigation.query.filter_by(
+            officer_db_id=current_user.officer_profile.id,
+            consumer_db_id=consumer.id,
+        ).first():
+            return jsonify({"error": "Forbidden: consumer is not part of an assigned case"}), 403
     return jsonify({"consumer": consumer.to_dict()}), 200
 
 
@@ -143,7 +157,9 @@ def create_consumer():
 @role_required("admin")
 def update_consumer(consumer_db_id):
     current_user = get_current_user()
-    consumer = Consumer.query.get_or_404(consumer_db_id)
+    consumer = db.session.get(Consumer, consumer_db_id)
+    if not consumer:
+        return jsonify({"error": "Consumer not found."}), 404
     data = request.get_json(silent=True) or {}
 
     if "email" in data:
@@ -186,7 +202,9 @@ def update_consumer(consumer_db_id):
 @role_required("admin")
 def delete_consumer(consumer_db_id):
     current_user = get_current_user()
-    consumer = Consumer.query.get_or_404(consumer_db_id)
+    consumer = db.session.get(Consumer, consumer_db_id)
+    if not consumer:
+        return jsonify({"error": "Consumer not found."}), 404
     cid = consumer.consumer_id
     user = consumer.user
     db.session.delete(consumer)
@@ -215,7 +233,9 @@ def create_officer():
     phone = (data.get("phone") or "").strip()
     zone = (data.get("zone") or "North Zone").strip()
     designation = (data.get("designation") or "Field Inspection Officer").strip()
-    password = data.get("password") or "Officer@123"
+    provided_password = data.get("password") or ""
+    invite_mode = not bool(provided_password.strip())
+    initial_password = provided_password if not invite_mode else secrets.token_urlsafe(24)
 
     if not all([full_name, email, phone]):
         return jsonify({"error": "Full name, email, and phone are required."}), 400
@@ -234,8 +254,9 @@ def create_officer():
         email=email,
         role="officer",
         is_active=True,
+        email_verified=True,
     )
-    user.set_password(password)
+    user.set_password(initial_password)
     db.session.add(user)
     db.session.flush()
 
@@ -249,6 +270,33 @@ def create_officer():
         designation=designation,
     )
     db.session.add(officer)
+
+    invite_setup_path = None
+    invite_email_sent = False
+    if invite_mode:
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+        db.session.add(
+            PasswordResetToken(
+                user_id=user.id,
+                token_hash=token_hash,
+                expires_at=datetime.now(timezone.utc) + timedelta(hours=24),
+            )
+        )
+        invite_setup_path = f"/reset-password?token={raw_token}"
+        frontend_url = (current_app.config.get("FRONTEND_URL") or "http://localhost:5176").rstrip("/")
+        setup_url = f"{frontend_url}{invite_setup_path}"
+        ok, _err = send_email(
+            email,
+            "SmartGrid AI Officer Account Invitation",
+            f"Hello {full_name},\n\nAn administrator has created your SmartGrid AI Officer account ({officer_code}).\nSet your password using this single-use link:\n{setup_url}\n",
+        )
+        invite_email_sent = ok
+
     log_activity(current_user, "Created Officer", f"Admin provisioned officer {officer_code} ({full_name})")
     db.session.commit()
-    return jsonify({"officer": officer.to_dict(), "message": "Officer created successfully."}), 201
+    resp = {"officer": officer.to_dict(), "message": "Officer created successfully."}
+    if invite_setup_path:
+        resp["invite_setup_path"] = invite_setup_path
+        resp["invite_email_sent"] = invite_email_sent
+    return jsonify(resp), 201

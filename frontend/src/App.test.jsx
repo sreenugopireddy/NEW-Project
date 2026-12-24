@@ -6,6 +6,8 @@ import { AuthProvider } from "./context/AuthContext";
 import LandingPage from "./pages/LandingPage";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
+import VerifyEmailPage from "./pages/VerifyEmailPage";
+import ResetPasswordPage from "./pages/ResetPasswordPage";
 
 describe("SmartGrid AI Frontend Components", () => {
   it("renders LandingPage with hero heading and demonstration data label", () => {
@@ -34,9 +36,9 @@ describe("SmartGrid AI Frontend Components", () => {
         </AuthProvider>
       </ThemeProvider>
     );
-    expect(screen.getByText("Admin")).toBeInTheDocument();
-    expect(screen.getByText("Officer")).toBeInTheDocument();
-    expect(screen.getByText("Consumer")).toBeInTheDocument();
+    expect(screen.getAllByText("Admin").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Officer").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Consumer").length).toBeGreaterThan(0);
   });
 
   it("renders RegisterPage for consumer registration", () => {
@@ -51,5 +53,29 @@ describe("SmartGrid AI Frontend Components", () => {
     );
     expect(screen.getByText(/Consumer Registration/i)).toBeInTheDocument();
     expect(screen.getByText(/Create Consumer Account/i)).toBeInTheDocument();
+  });
+
+  it("renders VerifyEmailPage and ResetPasswordPage", () => {
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/verify-email"]}>
+            <VerifyEmailPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+    expect(screen.getByText(/Email Verification/i)).toBeInTheDocument();
+
+    render(
+      <ThemeProvider>
+        <AuthProvider>
+          <MemoryRouter initialEntries={["/reset-password?token=abc"]}>
+            <ResetPasswordPage />
+          </MemoryRouter>
+        </AuthProvider>
+      </ThemeProvider>
+    );
+    expect(screen.getByText(/Set a New Password/i)).toBeInTheDocument();
   });
 });
